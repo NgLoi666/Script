@@ -13,6 +13,27 @@ NAME=gleamos
 die() { echo "LỖI: $*" >&2; exit 1; }
 dc() { docker compose -f "$BASE/docker-compose.yml" "$@"; }
 
+# Cài gói còn thiếu trên máy chủ (Debian/Ubuntu/Armbian, cả amd64 và arm64)
+install_deps() {
+  local missing=() c
+  for c in curl git; do command -v "$c" >/dev/null || missing+=("$c"); done
+  command -v docker >/dev/null || missing+=(docker.io)
+  if [ ${#missing[@]} -gt 0 ] || ! docker compose version >/dev/null 2>&1; then
+    command -v apt-get >/dev/null || die "chỉ tự cài được trên hệ dùng apt"
+    apt-get update
+    [ ${#missing[@]} -eq 0 ] || apt-get install -y ca-certificates "${missing[@]}"
+    # Tên gói compose khác nhau tùy bản phân phối
+    if ! docker compose version >/dev/null 2>&1; then
+      apt-get install -y docker-compose-v2 || apt-get install -y docker-compose-plugin || apt-get install -y docker-compose
+    fi
+    command -v systemctl >/dev/null && systemctl enable --now docker
+  fi
+  modprobe tun 2>/dev/null || true
+  if [ "$(uname -m)" = x86_64 ]; then
+    modprobe kvm_intel 2>/dev/null || modprobe kvm_amd 2>/dev/null || true
+  fi
+}
+
 preflight() {
   [ "$(id -u)" = 0 ] || die "hãy chạy bằng sudo"
   for c in docker curl git sha256sum; do command -v "$c" >/dev/null || die "thiếu lệnh: $c"; done
@@ -38,13 +59,18 @@ download_iso() {
 }
 
 write_compose() {
-  local kvm=N ram=1G cores devices="" mem_mb
+  local kvm=N ram=1G cores devices="" mem_mb gpu=N
   cores=$(nproc)
   mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
   if [ "$(uname -m)" = x86_64 ] && [ -e /dev/kvm ]; then
     kvm=Y
     devices+=$'      - /dev/kvm\n'
     [ "$mem_mb" -gt 6000 ] && ram=4G
+    # Image chỉ tăng tốc GPU trên amd64; tự bật cho Intel/AMD, tắt bằng GPU=N
+    if [ "${GPU:-}" != N ] && grep -qsE '0x(8086|1002)' /sys/class/drm/renderD*/device/vendor; then
+      gpu=Y
+      devices+=$'      - /dev/dri\n'
+    fi
   else
     echo "CẢNH BÁO: không có KVM cho x86, sẽ giả lập bằng phần mềm (rất chậm)."
   fi
@@ -58,6 +84,7 @@ services:
     container_name: $NAME
     environment:
       KVM: "$kvm"
+      GPU: "$gpu"
       RAM_SIZE: "${RAM_SIZE:-$ram}"
       CPU_CORES: "${CPU_CORES:-$cores}"
       DISK_SIZE: "${DISK_SIZE:-24G}"
@@ -115,12 +142,16 @@ import_all() {
   up
 }
 
+case "${1:-up}" in
+  up|import|setup) [ "$(id -u)" = 0 ] || die "hãy chạy bằng sudo"; install_deps ;;
+esac
 preflight
 case "${1:-up}" in
+  setup) echo "Đã đủ gói." ;;
   up) up ;;
   export) export_all ;;
   import) import_all "${2:-}" ;;
   stop) dc stop ;;
   logs) dc logs -f ;;
-  *) die "lệnh: up | export | import <thư mục> | stop | logs" ;;
+  *) die "lệnh: setup | up | export | import <thư mục> | stop | logs" ;;
 esac
